@@ -48,11 +48,11 @@ export const dirtyDozenPayloads: DirtyDozenCase[] = [
   },
   {
     id: 5,
-    name: 'Unverified Email Write',
+    name: 'Unverified Email Profile Self-Attestation Bypass',
     operation: 'create',
-    path: '/users/userA/foods/food1',
+    path: '/users/userA',
     auth: { uid: 'userA', email_verified: false },
-    payload: { id: 'food1', userId: 'userA', name: 'Milk', quantity: 1 },
+    payload: { uid: 'userA', fullName: 'Spoof', username: 'spoof', email: 'a@b.com', emailOtpVerified: true },
     expected: 'PERMISSION_DENIED',
   },
   {

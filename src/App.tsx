@@ -195,16 +195,16 @@ function ZeroCrumbsWorkspace() {
     }
   }
 
-  async function evaluateAndSyncUser(targetUser: User | null): Promise<void> {
+  async function evaluateAndSyncUser(targetUser: User | null): Promise<boolean> {
     if (!targetUser) {
       clearSessionWorkspaceState();
-      return;
+      return false;
     }
 
     if (targetUser.emailVerified) {
       setVerifiedUid(targetUser.uid);
       await syncVerifiedUserProfile(targetUser);
-      return;
+      return true;
     }
 
     setVerifyingAuth(true);
@@ -216,8 +216,10 @@ function ZeroCrumbsWorkspace() {
       if (otpVerified) {
         setVerifiedUid(targetUser.uid);
         await syncVerifiedUserProfile(targetUser, pendingMeta);
+        return true;
       } else {
         clearSessionWorkspaceState();
+        return false;
       }
     } finally {
       setVerifyingAuth(false);
@@ -317,14 +319,13 @@ function ZeroCrumbsWorkspace() {
       <AuthScreen
         unverifiedUser={user && !isVerifiedUser ? user : null}
         onVerifiedRefresh={async () => {
-          if (auth.currentUser) {
-            await auth.currentUser.reload();
-            await auth.currentUser.getIdToken(true);
-            const refreshed = auth.currentUser;
-            setUser(refreshed);
-            setAuthRefreshTick((t) => t + 1);
-            await evaluateAndSyncUser(refreshed);
-          }
+          if (!auth.currentUser) return false;
+          await auth.currentUser.reload();
+          await auth.currentUser.getIdToken(true);
+          const refreshed = auth.currentUser;
+          setUser(refreshed);
+          setAuthRefreshTick((t) => t + 1);
+          return evaluateAndSyncUser(refreshed);
         }}
       />
     );

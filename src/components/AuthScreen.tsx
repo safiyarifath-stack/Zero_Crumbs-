@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -10,35 +11,26 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  ArrowLeft,
+  AlertCircle,
   ArrowRight,
   CheckCircle2,
-  Clock,
   Eye,
   EyeOff,
   Leaf,
   Loader2,
   Mail,
   MailCheck,
-  ShieldCheck,
+  RefreshCw,
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { ensureUserProfile, getEmailOtpVerifiedStatus } from '../services/firestoreService';
-import {
-  buildGmailGoogleProvider,
-  clearGmailAccessToken,
-  connectGmailForOtpWithGoogle,
-  getGmailAccessToken,
-  setCachedGmailAccessToken,
-  subscribeGmailConnection,
-} from '../services/gmailService';
+import { clearGmailAccessToken } from '../services/gmailService';
 import { HERO_PANTRY_IMAGE } from '../types';
-import { ConfirmModal } from './ConfirmModal';
 import { FoodImage } from './FoodImage';
 
 interface AuthScreenProps {
   unverifiedUser: User | null;
-  onVerifiedRefresh: () => Promise<void>;
+  onVerifiedRefresh: () => Promise<boolean>;
 }
 
 type AuthMode = 'login' | 'signup' | 'reset';
@@ -48,14 +40,6 @@ export interface PendingSignupMeta {
   username?: string;
   emailOtpVerified?: boolean;
   otpProofToken?: string;
-}
-
-interface PendingOtpSignupState {
-  fullName: string;
-  username: string;
-  email: string;
-  password: string;
-  expiresInSeconds: number;
 }
 
 const USERNAME_HINT_KEY = 'zc_username_email_hints';
@@ -100,7 +84,9 @@ export function savePendingSignupMetaByEmail(email: string, meta: PendingSignupM
   }
 }
 
-export function peekPendingSignupMetaByEmail(email: string | null | undefined): PendingSignupMeta | undefined {
+export function peekPendingSignupMetaByEmail(
+  email: string | null | undefined
+): PendingSignupMeta | undefined {
   try {
     if (!email) return undefined;
     const key = `${PENDING_EMAIL_META_PREFIX}${normalizeEmailKey(email)}`;
@@ -112,7 +98,9 @@ export function peekPendingSignupMetaByEmail(email: string | null | undefined): 
   }
 }
 
-export function consumePendingSignupMetaByEmail(email: string | null | undefined): PendingSignupMeta | undefined {
+export function consumePendingSignupMetaByEmail(
+  email: string | null | undefined
+): PendingSignupMeta | undefined {
   try {
     if (!email) return undefined;
     const key = `${PENDING_EMAIL_META_PREFIX}${normalizeEmailKey(email)}`;
@@ -123,6 +111,39 @@ export function consumePendingSignupMetaByEmail(email: string | null | undefined
   } catch {
     return undefined;
   }
+}
+
+function evaluatePasswordStrength(pw: string): {
+  hasMinLength: boolean;
+  hasLetter: boolean;
+  hasNumber: boolean;
+  score: number;
+  label: 'Too Short' | 'Weak' | 'Fair' | 'Strong';
+} {
+  const hasMinLength = pw.length >= 8;
+  const hasLetter = /[A-Za-z]/.test(pw);
+  const hasNumber = /\d/.test(pw);
+  const hasSpecial = /[^A-Za-z0-9]/.test(pw);
+
+  let score = 0;
+  if (hasMinLength) score += 1;
+  if (hasLetter) score += 1;
+  if (hasNumber) score += 1;
+  if (pw.length >= 12 || hasSpecial) score += 1;
+
+  if (!pw) {
+    return { hasMinLength, hasLetter, hasNumber, score: 0, label: 'Too Short' };
+  }
+  if (!hasMinLength) {
+    return { hasMinLength, hasLetter, hasNumber, score: 1, label: 'Too Short' };
+  }
+  if (score <= 2) {
+    return { hasMinLength, hasLetter, hasNumber, score: 2, label: 'Weak' };
+  }
+  if (score === 3) {
+    return { hasMinLength, hasLetter, hasNumber, score: 3, label: 'Fair' };
+  }
+  return { hasMinLength, hasLetter, hasNumber, score: 4, label: 'Strong' };
 }
 
 export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProps) {
@@ -136,39 +157,18 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Email OTP verification state (Signup + Unverified existing account)
-  const [pendingOtpSignup, setPendingOtpSignup] = useState<PendingOtpSignupState | null>(null);
-  const [existingOtpSent, setExistingOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState('');
-  const [resendSeconds, setResendSeconds] = useState(0);
-
   const [loading, setLoading] = useState(false);
+  const [checkingVerification, setCheckingVerification] = useState(false);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [resendSeconds, setResendSeconds] = useState(0);
+  const [verificationEmailSent, setVerificationEmailSent] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
   const [needsConsoleEmailSetup, setNeedsConsoleEmailSetup] = useState(false);
-  const [emailOtpAvailable, setEmailOtpAvailable] = useState<boolean | null>(null);
-  const [gmailConnected, setGmailConnected] = useState(false);
-  const [gmailOtpConfirmOpen, setGmailOtpConfirmOpen] = useState(false);
 
-  useEffect(() => {
-    return subscribeGmailConnection(setGmailConnected);
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/auth/otp-status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { configured?: boolean } | null) => {
-        if (!active || !data || typeof data.configured !== 'boolean') return;
-        setEmailOtpAvailable(data.configured);
-      })
-      .catch(() => {
-        // Keep null if status check fails; send-otp endpoint handles errors cleanly
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const signupVerificationInFlightRef = useRef(false);
+  const lastUnverifiedUidRef = useRef<string | null>(null);
+  const lastFocusCheckAtRef = useRef(0);
 
   useEffect(() => {
     if (resendSeconds <= 0) return;
@@ -177,23 +177,61 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
   }, [resendSeconds]);
 
   useEffect(() => {
-    setExistingOtpSent(false);
-    setOtpCode('');
-    setResendSeconds(0);
-    setErrorMsg('');
-    setInfoMsg('');
+    const nextUid = unverifiedUser?.uid ?? null;
+    if (lastUnverifiedUidRef.current === nextUid) return;
+    lastUnverifiedUidRef.current = nextUid;
+
+    if (!nextUid) {
+      setResendSeconds(0);
+      setVerificationEmailSent(false);
+      return;
+    }
+
+    // Preserve in-progress signup feedback when transitioning immediately after createUserWithEmailAndPassword
+    if (!signupVerificationInFlightRef.current) {
+      setErrorMsg('');
+      setInfoMsg('');
+      setResendSeconds(0);
+      setVerificationEmailSent(false);
+    }
   }, [unverifiedUser?.uid]);
+
+  // Automatically re-check verification status when returning from email inbox tab
+  useEffect(() => {
+    if (!unverifiedUser) return;
+
+    const tryAutoCheck = async () => {
+      const now = Date.now();
+      if (now - lastFocusCheckAtRef.current < 4000) return;
+      lastFocusCheckAtRef.current = now;
+      try {
+        await onVerifiedRefresh();
+      } catch {
+        // Ignore silent focus check errors
+      }
+    };
+
+    const handleFocus = () => {
+      void tryAutoCheck();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void tryAutoCheck();
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [unverifiedUser, onVerifiedRefresh]);
 
   function resetNotices() {
     setErrorMsg('');
     setInfoMsg('');
     setNeedsConsoleEmailSetup(false);
-  }
-
-  function clearOtpFlow() {
-    setPendingOtpSignup(null);
-    setOtpCode('');
-    setResendSeconds(0);
   }
 
   function mapAuthError(err: unknown): string {
@@ -202,34 +240,38 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
 
     if (code === 'auth/operation-not-allowed') {
       setNeedsConsoleEmailSetup(true);
-      return 'Email/Password sign-in is not enabled in the Firebase project yet. Enable it in Firebase Console or use Continue with Google below.';
+      return 'Email/Password sign-in is not enabled in Firebase Authentication yet. Enable it in Firebase Console → Authentication → Sign-in method.';
     }
     if (code === 'auth/too-many-requests') {
-      return 'Too many authentication attempts. Please wait a few minutes and try again.';
+      return 'Too many attempts in a short time. Please wait a few minutes before trying again.';
     }
-    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/invalid-login-credentials'
+    ) {
       return 'Incorrect email or password. Please check your credentials and try again.';
     }
     if (code === 'auth/user-not-found') {
-      return 'No account found with those credentials.';
+      return 'No account found with that email address.';
     }
     if (code === 'auth/email-already-in-use') {
       return 'An account with this email already exists. Please sign in with your password instead.';
     }
     if (code === 'auth/weak-password') {
-      return 'Please choose a stronger password (at least 6 characters).';
+      return 'Please choose a stronger password (at least 8 characters with letters and numbers).';
     }
     if (code === 'auth/popup-blocked') {
-      return 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+      return 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again, or use Email & Password above.';
     }
     if (code === 'auth/cancelled-popup-request' || code === 'auth/popup-closed-by-user') {
       return 'Google sign-in popup was closed before finishing.';
     }
     if (code === 'auth/account-exists-with-different-credential') {
-      return 'An account already exists with this email using a different sign-in method. Please sign in with that method first.';
+      return 'An account already exists with this email using a different sign-in method. Please sign in with your email and password.';
     }
     if (code === 'auth/unauthorized-domain') {
-      return 'This domain is not authorized for Firebase sign-in yet. Add this app domain under Firebase Console → Authentication → Settings → Authorized domains.';
+      return 'Google Sign-In is not authorized for this domain in Firebase Console yet. Add this domain under Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password.';
     }
     if (code === 'auth/network-request-failed') {
       return 'Network error while contacting Firebase Authentication. Please check your internet connection and try again.';
@@ -240,73 +282,19 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
     if (code === 'auth/user-disabled') {
       return 'This account has been disabled. Please contact support for assistance.';
     }
-    return message;
-  }
-
-  async function requestEmailOtp(
-    targetEmail: string,
-    targetName: string,
-    purpose: 'signup' | 'verify-existing'
-  ): Promise<{ ok: boolean; expiresInSeconds: number }> {
-    const gmailToken = getGmailAccessToken();
-    const resp = await fetch('/api/auth/send-otp', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(gmailToken ? { 'X-Gmail-Access-Token': gmailToken } : {}),
-      },
-      body: JSON.stringify({
-        email: targetEmail,
-        fullName: targetName,
-        purpose,
-      }),
-    });
-
-    const data = (await resp.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      code?: string;
-      retryAfterSeconds?: number;
-      resendCooldownSeconds?: number;
-      expiresInSeconds?: number;
-      missingEmailService?: boolean;
-    };
-
-    if (!resp.ok) {
-      if (data.code === 'GMAIL_AUTH_REQUIRED') {
-        clearGmailAccessToken();
-      }
-      if (data.missingEmailService) {
-        setEmailOtpAvailable(false);
-      }
-      if (typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-        setResendSeconds((prev) => Math.max(prev, data.retryAfterSeconds || 0));
-      }
-      throw new Error(
-        data.error ||
-          (data.missingEmailService
-            ? 'Email verification is temporarily unavailable right now. Please try again in a few minutes or continue with Google.'
-            : 'Could not send verification OTP email.')
-      );
+    if (code === 'auth/internal-error' || message.toLowerCase().includes('oauth')) {
+      return 'Google Sign-In could not be completed. If this project is in Google Cloud OAuth Testing mode, only approved Google test users can use Google Sign-In until published—you can register and sign in anytime using Email & Password.';
     }
-
-    setEmailOtpAvailable(true);
-
-    setResendSeconds(data.resendCooldownSeconds || 30);
-    return {
-      ok: true,
-      expiresInSeconds: data.expiresInSeconds || 300,
-    };
+    return message;
   }
 
   async function handleGoogleSignIn() {
     resetNotices();
     setLoading(true);
     try {
-      const provider = buildGmailGoogleProvider();
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
       const cred = await signInWithPopup(auth, provider);
-      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
-      setCachedGmailAccessToken(cred.user, oauthCred?.accessToken);
       await ensureUserProfile(cred.user);
     } catch (err) {
       setErrorMsg(mapAuthError(err));
@@ -321,7 +309,7 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
 
     const trimmed = identifier.trim();
     if (!trimmed) {
-      setErrorMsg('Please enter your email address or username.');
+      setErrorMsg('Please enter your email address or saved username.');
       return;
     }
 
@@ -330,11 +318,16 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
       const hinted = lookupUsernameHint(trimmed);
       if (!hinted) {
         setErrorMsg(
-          'Username lookup is not cached on this browser yet. Please enter your account email address to sign in securely.'
+          'Username lookup is not saved on this browser yet. Please enter your full email address to sign in.'
         );
         return;
       }
       resolvedEmail = hinted;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
     }
 
     if (!password) {
@@ -351,6 +344,7 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
         const profile = await ensureUserProfile(cred.user);
         saveUsernameHint(profile.username, resolvedEmail);
       }
+      // If unverified, App.tsx automatically switches to the Email Verification screen.
     } catch (err) {
       setErrorMsg(mapAuthError(err));
     } finally {
@@ -358,16 +352,17 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
     }
   }
 
-  async function handleSignupStart(e: React.FormEvent) {
+  async function handleSignupSubmit(e: React.FormEvent) {
     e.preventDefault();
     resetNotices();
 
     const cleanFull = fullName.trim();
     const cleanUser = username.trim();
     const cleanEmail = email.trim();
+    const strength = evaluatePasswordStrength(password);
 
     if (cleanFull.length < 2) {
-      setErrorMsg('Please enter your full name.');
+      setErrorMsg('Please enter your full name (at least 2 characters).');
       return;
     }
     if (!/^[a-zA-Z0-9_.-]{2,40}$/.test(cleanUser)) {
@@ -380,8 +375,10 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
       setErrorMsg('Please enter a valid email address.');
       return;
     }
-    if (password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters long.');
+    if (!strength.hasMinLength || !strength.hasLetter || !strength.hasNumber) {
+      setErrorMsg(
+        'Password must be at least 8 characters and include at least one letter and one number.'
+      );
       return;
     }
     if (password !== confirmPassword) {
@@ -390,233 +387,79 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
     }
 
     setLoading(true);
+    signupVerificationInFlightRef.current = true;
+    saveUsernameHint(cleanUser, cleanEmail);
+    savePendingSignupMetaByEmail(cleanEmail, {
+      fullName: cleanFull,
+      username: cleanUser,
+    });
+
     try {
-      const { expiresInSeconds } = await requestEmailOtp(cleanEmail, cleanFull, 'signup');
-      setPendingOtpSignup({
-        fullName: cleanFull,
-        username: cleanUser,
-        email: cleanEmail,
-        password,
-        expiresInSeconds,
-      });
-      setOtpCode('');
-      setInfoMsg(
-        `We sent a 6-digit verification code to ${cleanEmail}. Enter it within 5 minutes to create your account.`
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to send verification OTP.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleVerifySignupOtp(e: React.FormEvent) {
-    e.preventDefault();
-    if (!pendingOtpSignup) return;
-    resetNotices();
-
-    const cleanOtp = otpCode.replace(/\D/g, '');
-    if (cleanOtp.length !== 6) {
-      setErrorMsg('Please enter the 6-digit verification code from your email.');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const verifyResp = await fetch('/api/auth/verify-otp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: pendingOtpSignup.email,
-          otp: cleanOtp,
-          purpose: 'signup',
-        }),
-      });
-      const verifyData = (await verifyResp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        otpProofToken?: string;
-        error?: string;
-      };
-
-      if (!verifyResp.ok || !verifyData.otpProofToken) {
-        throw new Error(verifyData.error || 'OTP verification failed. Please check the code and try again.');
-      }
-
-      const otpProofToken = verifyData.otpProofToken;
-
-      // Save pending profile metadata BEFORE creating Firebase Auth user so App.tsx onAuthStateChanged
-      // immediately knows this signup completed Email OTP verification.
-      saveUsernameHint(pendingOtpSignup.username, pendingOtpSignup.email);
-      savePendingSignupMetaByEmail(pendingOtpSignup.email, {
-        fullName: pendingOtpSignup.fullName,
-        username: pendingOtpSignup.username,
-        emailOtpVerified: true,
-        otpProofToken,
-      });
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      await updateProfile(cred.user, { displayName: cleanFull }).catch(() => undefined);
 
       try {
-        const cred = await createUserWithEmailAndPassword(
-          auth,
-          pendingOtpSignup.email,
-          pendingOtpSignup.password
+        await sendEmailVerification(cred.user);
+        setVerificationEmailSent(true);
+        setResendSeconds(60);
+        setInfoMsg(
+          `Account created! A verification email has been sent to ${cleanEmail}. Open your inbox (check Spam/Junk too), click the verification link, and then tap "I've Verified My Email".`
         );
-        await updateProfile(cred.user, { displayName: pendingOtpSignup.fullName });
-        await ensureUserProfile(cred.user, {
-          fullName: pendingOtpSignup.fullName,
-          username: pendingOtpSignup.username,
-          email: pendingOtpSignup.email,
-          emailOtpVerified: true,
-        });
-
-        try {
-          const idToken = await cred.user.getIdToken();
-          await fetch('/api/auth/confirm-verified', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({ otpProofToken }),
-          });
-        } catch {
-          // Non-fatal; Firestore profile emailOtpVerified is already persisted
-        }
-
-        clearOtpFlow();
-        await onVerifiedRefresh();
-      } catch (firebaseErr) {
-        consumePendingSignupMetaByEmail(pendingOtpSignup.email);
-        const mapped = mapAuthError(firebaseErr);
-        const code = (firebaseErr as { code?: string })?.code;
-        if (code === 'auth/email-already-in-use') {
-          clearOtpFlow();
-          setMode('login');
-          setIdentifier(pendingOtpSignup.email);
-        }
-        setErrorMsg(mapped);
+      } catch (verifyErr) {
+        setVerificationEmailSent(false);
+        setErrorMsg(
+          `Your account was created, but Firebase could not send the verification email yet: ${mapAuthError(verifyErr)} Click "Resend Verification Email" below to try again.`
+        );
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not verify OTP.');
+    } catch (firebaseErr) {
+      consumePendingSignupMetaByEmail(cleanEmail);
+      const mapped = mapAuthError(firebaseErr);
+      const code = (firebaseErr as { code?: string })?.code;
+      if (code === 'auth/email-already-in-use') {
+        setMode('login');
+        setIdentifier(cleanEmail);
+      }
+      setErrorMsg(mapped);
     } finally {
+      signupVerificationInFlightRef.current = false;
       setLoading(false);
     }
   }
 
-  async function handleResendSignupOtp() {
-    if (!pendingOtpSignup || resendSeconds > 0 || loading) return;
+  async function handleResendFirebaseVerification() {
+    if (!unverifiedUser || resendingVerification || resendSeconds > 0) return;
     resetNotices();
-    setLoading(true);
+    setResendingVerification(true);
     try {
-      await requestEmailOtp(pendingOtpSignup.email, pendingOtpSignup.fullName, 'signup');
-      setOtpCode('');
-      setInfoMsg(`A new 6-digit verification code was sent to ${pendingOtpSignup.email}.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not resend OTP.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function executeSendExistingVerificationOtp() {
-    if (!unverifiedUser?.email || resendSeconds > 0 || loading) return;
-    resetNotices();
-    setLoading(true);
-    try {
-      await requestEmailOtp(
-        unverifiedUser.email,
-        unverifiedUser.displayName || '',
-        'verify-existing'
-      );
-      setExistingOtpSent(true);
-      setOtpCode('');
+      await sendEmailVerification(unverifiedUser);
+      setVerificationEmailSent(true);
+      setResendSeconds(60);
       setInfoMsg(
-        `A 6-digit verification code has been sent to ${unverifiedUser.email}. It expires in 5 minutes.`
+        `A fresh verification email was sent to ${unverifiedUser.email}. Please check your inbox and spam folder, click the link, then tap "I've Verified My Email".`
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not send verification OTP.');
+      setVerificationEmailSent(false);
+      setErrorMsg(`Could not send verification email: ${mapAuthError(err)}`);
     } finally {
-      setLoading(false);
+      setResendingVerification(false);
     }
   }
 
-  function handleRequestExistingVerificationOtp() {
-    if (getGmailAccessToken()) {
-      setGmailOtpConfirmOpen(true);
-    } else {
-      void executeSendExistingVerificationOtp();
-    }
-  }
-
-  async function handleConnectGmailOnUnverifiedScreen() {
+  async function handleCheckVerificationStatus() {
+    if (!unverifiedUser || checkingVerification) return;
     resetNotices();
-    setLoading(true);
+    setCheckingVerification(true);
     try {
-      const res = await connectGmailForOtpWithGoogle();
-      setInfoMsg(
-        `Gmail (${res.email || 'Google account'}) connected with send-only access. Click "Send 6-Digit Email OTP" to send your verification code.`
-      );
+      const verified = await onVerifiedRefresh();
+      if (!verified) {
+        setErrorMsg(
+          `Your email (${unverifiedUser.email}) is still Not Verified. Please click the verification link in your inbox (also check Spam/Promotions), then try checking again.`
+        );
+      }
     } catch (err) {
       setErrorMsg(mapAuthError(err));
     } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleVerifyExistingOtp(e: React.FormEvent) {
-    e.preventDefault();
-    if (!unverifiedUser?.email) return;
-    resetNotices();
-
-    const cleanOtp = otpCode.replace(/\D/g, '');
-    if (cleanOtp.length !== 6) {
-      setErrorMsg('Please enter the 6-digit verification code sent to your email.');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const verifyResp = await fetch('/api/auth/verify-otp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: unverifiedUser.email,
-          otp: cleanOtp,
-          purpose: 'verify-existing',
-        }),
-      });
-      const verifyData = (await verifyResp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        otpProofToken?: string;
-        error?: string;
-      };
-
-      if (!verifyResp.ok || !verifyData.otpProofToken) {
-        throw new Error(verifyData.error || 'Incorrect or expired verification code.');
-      }
-
-      await ensureUserProfile(unverifiedUser, {
-        emailOtpVerified: true,
-      });
-
-      try {
-        const idToken = await unverifiedUser.getIdToken();
-        await fetch('/api/auth/confirm-verified', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({ otpProofToken: verifyData.otpProofToken }),
-        });
-      } catch {
-        // Non-fatal; Firestore profile emailOtpVerified is saved
-      }
-
-      await onVerifiedRefresh();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not verify email OTP.');
-    } finally {
-      setLoading(false);
+      setCheckingVerification(false);
     }
   }
 
@@ -631,7 +474,9 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
     setLoading(true);
     try {
       await sendPasswordResetEmail(auth, target);
-      setInfoMsg(`Password reset instructions sent to ${target}. Check your inbox.`);
+      setInfoMsg(
+        `Password reset email sent to ${target}. Open the link in your inbox (check spam/junk too) to set a new password.`
+      );
     } catch (err) {
       setErrorMsg(mapAuthError(err));
     } finally {
@@ -639,25 +484,56 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
     }
   }
 
+  async function handleSignOutUnverified() {
+    resetNotices();
+    clearGmailAccessToken();
+    await signOut(auth);
+  }
+
+  const passwordStrength = evaluatePasswordStrength(password);
+
   if (unverifiedUser) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] dark:bg-[#0F1713] flex items-center justify-center p-4 sm:p-6">
         <div className="max-w-md w-full bg-white dark:bg-[#17211C] border border-[#E5E7E2] dark:border-[#27362E] rounded-2xl p-6 sm:p-8 space-y-5 shadow-xs">
-          <div className="w-12 h-12 rounded-xl bg-[#EEF3EC] dark:bg-[#1B3328] text-[#1B4332] dark:text-[#82C9A5] flex items-center justify-center">
-            <MailCheck className="w-6 h-6" />
+          <div className="flex items-start justify-between gap-3">
+            <div className="w-12 h-12 rounded-xl bg-[#EEF3EC] dark:bg-[#1B3328] text-[#1B4332] dark:text-[#82C9A5] flex items-center justify-center shrink-0">
+              <MailCheck className="w-6 h-6" />
+            </div>
+
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FBF4E9] dark:bg-[#2C2418] border border-[#E7D4B5] dark:border-[#5D492B] text-xs font-semibold text-[#7A561E] dark:text-[#E8C58E]">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>Email Not Verified</span>
+            </span>
           </div>
 
           <div>
             <h1 className="font-display text-2xl font-semibold text-[#1A2820] dark:text-[#EBF2ED] mb-2">
-              Verify your email via OTP
+              Verify your email address
             </h1>
             <p className="text-sm text-[#4F5E55] dark:text-[#9CB0A4] leading-relaxed">
-              Only verified accounts can access your private Zero Crumbs workspace. Send a 6-digit
-              OTP verification code to{' '}
-              <span className="font-medium text-[#1A2820] dark:text-[#EBF2ED]">
+              To keep your household pantry and data private, verify{' '}
+              <span className="font-medium text-[#1A2820] dark:text-[#EBF2ED] break-all">
                 {unverifiedUser.email}
               </span>{' '}
-              to unlock your account.
+              before opening your Zero Crumbs workspace.
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-[#FAF9F6] dark:bg-[#131C17] border border-[#E5E7E2] dark:border-[#24322B] text-xs text-[#4F5E55] dark:text-[#9CB0A4] space-y-1">
+            <p className="font-medium text-[#1A2820] dark:text-[#EBF2ED]">
+              Verification Status:{' '}
+              <span className="text-[#9E2F2F] dark:text-[#F5B0A6]">Not Verified</span>
+              {verificationEmailSent && (
+                <span className="text-[#1B4332] dark:text-[#82C9A5]">
+                  {' '}
+                  · Verification email sent
+                </span>
+              )}
+            </p>
+            <p>
+              Open the Firebase verification email sent to your inbox (and Spam/Promotions), click
+              the verification link, then confirm below.
             </p>
           </div>
 
@@ -674,131 +550,55 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
             </div>
           )}
 
-          {emailOtpAvailable === false && !gmailConnected && !errorMsg && (
-            <div className="p-3.5 rounded-xl bg-[#F4F5F2] dark:bg-[#131C17] border border-[#DCE0D8] dark:border-[#27362E] text-xs text-[#4F5E55] dark:text-[#9CB0A4]">
-              Email verification codes are temporarily unavailable right now. You can use Google
-              sign-in below to send your verification code or try again shortly.
-            </div>
-          )}
-
-          {!existingOtpSent ? (
-            <div className="space-y-3">
-              <button
-                type="button"
-                disabled={loading || !unverifiedUser.email}
-                onClick={handleRequestExistingVerificationOtp}
-                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}
-                {loading ? 'Sending OTP...' : 'Send 6-Digit Email OTP'}
-              </button>
-
-              {!gmailConnected && (
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => void handleConnectGmailOnUnverifiedScreen()}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-md bg-white dark:bg-[#0F1713] border border-[#DADCE0] dark:border-[#2B3B32] text-sm font-medium text-[#3C4043] dark:text-[#EBF2ED] hover:bg-[#F8F9FA] dark:hover:bg-[#1F2D25] transition-colors flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
-                >
-                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                    />
-                  </svg>
-                  <span>Sign in with Google (Send OTP via Gmail)</span>
-                </button>
+          <div className="space-y-3">
+            <button
+              type="button"
+              disabled={checkingVerification || resendingVerification}
+              onClick={() => void handleCheckVerificationStatus()}
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+            >
+              {checkingVerification ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
               )}
+              <span>
+                {checkingVerification
+                  ? 'Checking Verification Status...'
+                  : "I've Verified My Email — Continue"}
+              </span>
+            </button>
 
-              <button
-                type="button"
-                onClick={() => signOut(auth)}
-                className="w-full min-h-[44px] py-2 text-sm text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] transition-colors cursor-pointer"
-              >
-                Sign out and use another account
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={handleVerifyExistingOtp} className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE]">
-                    6-Digit Email OTP
-                  </label>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[#5A6A60] dark:text-[#9CB0A4]">
-                    <Clock className="w-3 h-3" />
-                    Expires in 5 mins
-                  </span>
-                </div>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={6}
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="••••••"
-                  className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0F1713] border border-[#DCE0D8] dark:border-[#2B3B32] text-center font-mono text-xl tracking-[0.4em] text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                />
-              </div>
+            <button
+              type="button"
+              disabled={resendingVerification || checkingVerification || resendSeconds > 0}
+              onClick={() => void handleResendFirebaseVerification()}
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white dark:bg-[#0F1713] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm font-medium text-[#1A2820] dark:text-[#EBF2ED] hover:bg-[#F4F5F2] dark:hover:bg-[#1F2D25] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {resendingVerification ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Mail className="w-4 h-4" />
+              )}
+              <span>
+                {resendingVerification
+                  ? 'Sending Verification Email...'
+                  : resendSeconds > 0
+                    ? `Resend Verification Email (${resendSeconds}s)`
+                    : 'Resend Verification Email'}
+              </span>
+            </button>
 
-              <button
-                type="submit"
-                disabled={loading || otpCode.length !== 6}
-                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                {loading ? 'Verifying OTP...' : 'Verify Email & Open Workspace'}
-                {!loading && <ArrowRight className="w-4 h-4" />}
-              </button>
-
-              <div className="pt-3 border-t border-[#ECEEE8] dark:border-[#24322B] flex items-center justify-between gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => signOut(auth)}
-                  className="text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] cursor-pointer min-h-[36px]"
-                >
-                  Sign out
-                </button>
-                <button
-                  type="button"
-                  disabled={resendSeconds > 0 || loading}
-                  onClick={handleRequestExistingVerificationOtp}
-                  className="font-medium text-[#1B4332] dark:text-[#82C9A5] hover:underline disabled:text-[#6B7A70] dark:disabled:text-[#6E8277] disabled:no-underline cursor-pointer disabled:cursor-not-allowed min-h-[36px]"
-                >
-                  {resendSeconds > 0 ? `Resend OTP in ${resendSeconds}s` : 'Resend OTP'}
-                </button>
-              </div>
-            </form>
-          )}
+            <button
+              type="button"
+              disabled={checkingVerification || resendingVerification}
+              onClick={() => void handleSignOutUnverified()}
+              className="w-full min-h-[42px] py-2 text-sm text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] transition-colors cursor-pointer"
+            >
+              Sign out and use another account
+            </button>
+          </div>
         </div>
-
-        <ConfirmModal
-          open={gmailOtpConfirmOpen}
-          title="Send verification OTP via Gmail?"
-          message={`Send a 6-digit verification code to ${unverifiedUser.email} using your connected Gmail account?`}
-          confirmLabel="Send OTP via Gmail"
-          loading={loading}
-          onCancel={() => {
-            if (!loading) setGmailOtpConfirmOpen(false);
-          }}
-          onConfirm={() => {
-            setGmailOtpConfirmOpen(false);
-            void executeSendExistingVerificationOtp();
-          }}
-        />
       </div>
     );
   }
@@ -851,418 +651,355 @@ export function AuthScreen({ unverifiedUser, onVerifiedRefresh }: AuthScreenProp
       {/* Right Authentication Panel */}
       <div className="lg:col-span-6 flex items-center justify-center p-5 sm:p-10 lg:p-14">
         <div className="w-full max-w-md">
-          {pendingOtpSignup ? (
-            /* Dedicated 6-Digit Email OTP Verification Screen for Signup */
-            <div className="bg-white dark:bg-[#17211C] border border-[#E5E7E2] dark:border-[#27362E] rounded-2xl p-6 sm:p-7 space-y-5 shadow-xs">
-              <div className="flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearOtpFlow();
-                    resetNotices();
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] cursor-pointer min-h-[36px]"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  Edit details
-                </button>
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-[#1B4332] dark:text-[#82C9A5]">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  Email OTP
-                </span>
+          <div className="mb-6">
+            <h2 className="font-display text-2xl font-semibold text-[#1A2820] dark:text-[#EBF2ED] mb-1">
+              {mode === 'login' && 'Welcome back to Zero Crumbs'}
+              {mode === 'signup' && 'Create your Zero Crumbs account'}
+              {mode === 'reset' && 'Reset your password'}
+            </h2>
+            <p className="text-sm text-[#5A6A60] dark:text-[#9CB0A4]">
+              {mode === 'login' &&
+                'Sign in with your email and password to open your private pantry workspace.'}
+              {mode === 'signup' &&
+                'Register with any valid email address and verify via link to get started.'}
+              {mode === 'reset' &&
+                'Enter your registered email address and we will send a password reset link.'}
+            </p>
+          </div>
+
+          {mode !== 'reset' && (
+            <div className="grid grid-cols-2 gap-1 p-1 bg-[#EFEFE9] dark:bg-[#121B16] rounded-xl mb-5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  resetNotices();
+                }}
+                className={`min-h-[42px] py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                  mode === 'login'
+                    ? 'bg-white dark:bg-[#21352B] text-[#1A2820] dark:text-[#EBF2ED] shadow-xs'
+                    : 'text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED]'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('signup');
+                  resetNotices();
+                }}
+                className={`min-h-[42px] py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                  mode === 'signup'
+                    ? 'bg-white dark:bg-[#21352B] text-[#1A2820] dark:text-[#EBF2ED] shadow-xs'
+                    : 'text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED]'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="mb-5 p-3.5 rounded-xl bg-[#FDF2EC] dark:bg-[#331B1B] border border-[#EBC6BA] dark:border-[#6B3232] text-sm text-[#9E2F2F] dark:text-[#FCA5A5]">
+              {errorMsg}
+            </div>
+          )}
+
+          {infoMsg && (
+            <div className="mb-5 p-3.5 rounded-xl bg-[#EEF3EC] dark:bg-[#1B3328] border border-[#C7DBC9] dark:border-[#2E4D3E] text-sm text-[#1B4332] dark:text-[#82C9A5] flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>{infoMsg}</span>
+            </div>
+          )}
+
+          {needsConsoleEmailSetup && (
+            <div className="mb-5 p-4 rounded-xl bg-[#FBF4E9] dark:bg-[#2C2214] border border-[#E7D4B5] dark:border-[#5C4421] text-xs text-[#614721] dark:text-[#FCD34D] space-y-1.5">
+              <p className="font-semibold">How to enable Email/Password Sign-In:</p>
+              <p>
+                1. Open your Firebase Console → <strong>Authentication</strong> →{' '}
+                <strong>Sign-in method</strong>.
+              </p>
+              <p>
+                2. Click <strong>Email/Password</strong>, toggle <strong>Enable</strong>, and save.
+              </p>
+            </div>
+          )}
+
+          {/* LOGIN: EMAIL + PASSWORD */}
+          {mode === 'login' && (
+            <form onSubmit={handleEmailLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1.5">
+                  Email Address
+                </label>
+                <input
+                  type="text"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                />
               </div>
 
               <div>
-                <h2 className="font-display text-xl font-semibold text-[#1A2820] dark:text-[#EBF2ED] mb-1">
-                  Verify your email address
-                </h2>
-                <p className="text-sm text-[#5A6A60] dark:text-[#9CB0A4]">
-                  Enter the 6-digit verification code sent to{' '}
-                  <strong className="text-[#1A2820] dark:text-[#EBF2ED] break-all">
-                    {pendingOtpSignup.email}
-                  </strong>
-                  .
-                </p>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE]">
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('reset');
+                      if (identifier.includes('@') && !email) {
+                        setEmail(identifier.trim());
+                      }
+                      resetNotices();
+                    }}
+                    className="text-xs font-medium text-[#355E4B] dark:text-[#82C9A5] hover:underline cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 pr-11 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-[#6B7A70] dark:text-[#90A498] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
-              {errorMsg && (
-                <div className="p-3.5 rounded-xl bg-[#FDF2EC] dark:bg-[#331B1B] border border-[#EBC6BA] dark:border-[#6B3232] text-sm text-[#9E2F2F] dark:text-[#FCA5A5]">
-                  {errorMsg}
-                </div>
-              )}
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                {loading ? 'Signing in...' : 'Sign In'}
+                {!loading && <ArrowRight className="w-4 h-4" />}
+              </button>
+            </form>
+          )}
 
-              {infoMsg && (
-                <div className="p-3.5 rounded-xl bg-[#EEF3EC] dark:bg-[#1B3328] border border-[#C7DBC9] dark:border-[#2E4D3E] text-sm text-[#1B4332] dark:text-[#82C9A5] flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
-                  <span>{infoMsg}</span>
-                </div>
-              )}
-
-              <form onSubmit={handleVerifySignupOtp} className="space-y-4">
+          {/* CREATE ACCOUNT: PUBLIC FIREBASE EMAIL & PASSWORD REGISTRATION */}
+          {mode === 'signup' && (
+            <form onSubmit={handleSignupSubmit} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE]">
-                      6-Digit Email OTP Code
-                    </label>
-                    <span className="inline-flex items-center gap-1 text-[11px] text-[#5A6A60] dark:text-[#9CB0A4]">
-                      <Clock className="w-3 h-3" />
-                      Valid for 5 minutes
-                    </span>
-                  </div>
+                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
+                    Full Name *
+                  </label>
                   <input
                     type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="••••••"
-                    className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0F1713] border border-[#DCE0D8] dark:border-[#2B3B32] text-center font-mono text-xl tracking-[0.4em] text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="Maya Lin"
+                    autoComplete="name"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
                   />
                 </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || otpCode.length !== 6}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {loading ? 'Verifying & creating account...' : 'Verify & Create Account'}
-                  {!loading && <ArrowRight className="w-4 h-4" />}
-                </button>
-              </form>
-
-              <div className="pt-3 border-t border-[#ECEEE8] dark:border-[#24322B] flex items-center justify-between gap-2 text-xs">
-                <span className="text-[#5A6A60] dark:text-[#9CB0A4]">Didn’t receive the email?</span>
-                <button
-                  type="button"
-                  disabled={resendSeconds > 0 || loading}
-                  onClick={() => void handleResendSignupOtp()}
-                  className="font-medium text-[#1B4332] dark:text-[#82C9A5] hover:underline disabled:text-[#6B7A70] dark:disabled:text-[#6E8277] disabled:no-underline cursor-pointer disabled:cursor-not-allowed min-h-[36px]"
-                >
-                  {resendSeconds > 0 ? `Resend OTP in ${resendSeconds}s` : 'Resend OTP'}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="mb-6">
-                <h2 className="font-display text-2xl font-semibold text-[#1A2820] dark:text-[#EBF2ED] mb-1">
-                  {mode === 'login' && 'Welcome back to Zero Crumbs'}
-                  {mode === 'signup' && 'Create your Zero Crumbs account'}
-                  {mode === 'reset' && 'Reset your password'}
-                </h2>
-                <p className="text-sm text-[#5A6A60] dark:text-[#9CB0A4]">
-                  {mode === 'login' &&
-                    'Access your private food inventory, expiry alerts, and charity listings.'}
-                  {mode === 'signup' &&
-                    'Register with your email and verify with a 6-digit OTP to get started.'}
-                  {mode === 'reset' && 'Enter your account email and we will send a reset link.'}
-                </p>
-              </div>
-
-              {mode !== 'reset' && (
-                <div className="grid grid-cols-2 gap-1 p-1 bg-[#EFEFE9] dark:bg-[#121B16] rounded-xl mb-5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login');
-                      resetNotices();
-                    }}
-                    className={`min-h-[42px] py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
-                      mode === 'login'
-                        ? 'bg-white dark:bg-[#21352B] text-[#1A2820] dark:text-[#EBF2ED] shadow-xs'
-                        : 'text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED]'
-                    }`}
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('signup');
-                      resetNotices();
-                    }}
-                    className={`min-h-[42px] py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
-                      mode === 'signup'
-                        ? 'bg-white dark:bg-[#21352B] text-[#1A2820] dark:text-[#EBF2ED] shadow-xs'
-                        : 'text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED]'
-                    }`}
-                  >
-                    Create Account
-                  </button>
-                </div>
-              )}
-
-              {errorMsg && (
-                <div className="mb-5 p-3.5 rounded-xl bg-[#FDF2EC] dark:bg-[#331B1B] border border-[#EBC6BA] dark:border-[#6B3232] text-sm text-[#9E2F2F] dark:text-[#FCA5A5]">
-                  {errorMsg}
-                </div>
-              )}
-
-              {infoMsg && (
-                <div className="mb-5 p-3.5 rounded-xl bg-[#EEF3EC] dark:bg-[#1B3328] border border-[#C7DBC9] dark:border-[#2E4D3E] text-sm text-[#1B4332] dark:text-[#82C9A5] flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
-                  <span>{infoMsg}</span>
-                </div>
-              )}
-
-              {needsConsoleEmailSetup && (
-                <div className="mb-5 p-4 rounded-xl bg-[#FBF4E9] dark:bg-[#2C2214] border border-[#E7D4B5] dark:border-[#5C4421] text-xs text-[#614721] dark:text-[#FCD34D] space-y-1.5">
-                  <p className="font-semibold">How to enable Email/Password Sign-In:</p>
-                  <p>
-                    1. Open your Firebase Console → <strong>Authentication</strong> →{' '}
-                    <strong>Sign-in method</strong>.
-                  </p>
-                  <p>
-                    2. Click <strong>Email/Password</strong>, toggle <strong>Enable</strong>, and save.
-                  </p>
-                  <p>Or use Continue with Google below right now.</p>
-                </div>
-              )}
-
-              {mode === 'signup' && emailOtpAvailable === false && !errorMsg && (
-                <div className="mb-5 p-3.5 rounded-xl bg-[#F4F5F2] dark:bg-[#131C17] border border-[#DCE0D8] dark:border-[#27362E] text-xs text-[#4F5E55] dark:text-[#9CB0A4]">
-                  Email verification is temporarily unavailable right now. Please try again in a
-                  few minutes, or continue instantly with Google below.
-                </div>
-              )}
-
-              {/* LOGIN: EMAIL / USERNAME + PASSWORD */}
-              {mode === 'login' && (
-                <form onSubmit={handleEmailLogin} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1.5">
-                      Email or Username
-                    </label>
-                    <input
-                      type="text"
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="you@example.com or username"
-                      autoComplete="username"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE]">
-                        Password
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMode('reset');
-                          resetNotices();
-                        }}
-                        className="text-xs font-medium text-[#355E4B] dark:text-[#82C9A5] hover:underline cursor-pointer"
-                      >
-                        Forgot password?
-                      </button>
-                    </div>
-                    <div className="relative">
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter your password"
-                        autoComplete="current-password"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 pr-11 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-[#6B7A70] dark:text-[#90A498] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] cursor-pointer"
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  >
-                    {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {loading ? 'Signing in...' : 'Sign In'}
-                    {!loading && <ArrowRight className="w-4 h-4" />}
-                  </button>
-                </form>
-              )}
-
-              {/* SIGNUP: EMAIL + 6-DIGIT EMAIL OTP */}
-              {mode === 'signup' && (
-                <form onSubmit={handleSignupStart} className="space-y-3.5">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
-                        Full Name *
-                      </label>
-                      <input
-                        type="text"
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Maya Lin"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
-                        Username *
-                      </label>
-                      <input
-                        type="text"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="mayalin"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
-                      Email Address *
-                    </label>
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="maya@example.com"
-                      autoComplete="email"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
-                        Password *
-                      </label>
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Min. 6 characters"
-                        autoComplete="new-password"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
-                        Confirm Password *
-                      </label>
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Repeat password"
-                        autoComplete="new-password"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                      />
-                    </div>
-                  </div>
-
-                  <label className="inline-flex items-center gap-2 text-xs text-[#5A6A60] dark:text-[#9CB0A4] cursor-pointer min-h-[32px]">
-                    <input
-                      type="checkbox"
-                      checked={showPassword}
-                      onChange={(e) => setShowPassword(e.target.checked)}
-                      className="rounded border-[#DCE0D8] dark:border-[#2B3B32] text-[#1B4332]"
-                    />
-                    Show passwords
+                <div>
+                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
+                    Username *
                   </label>
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="mayalin"
+                    autoComplete="username"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                  />
+                </div>
+              </div>
 
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  >
-                    {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {loading ? 'Sending Verification OTP...' : 'Send 6-Digit Email OTP'}
-                    {!loading && <ArrowRight className="w-4 h-4" />}
-                  </button>
-                </form>
-              )}
+              <div>
+                <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
+                  Email Address *
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="maya@example.com"
+                  autoComplete="email"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                />
+              </div>
 
-              {mode === 'reset' && (
-                <form onSubmit={handlePasswordReset} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1.5">
-                      Account Email Address
-                    </label>
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
-                    />
-                  </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
+                    Password *
+                  </label>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Min. 8 chars (A-Z + 0-9)"
+                    autoComplete="new-password"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1">
+                    Confirm Password *
+                  </label>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Repeat password"
+                    autoComplete="new-password"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                  />
+                </div>
+              </div>
 
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                  >
-                    {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {loading ? 'Sending reset link...' : 'Send Password Reset Email'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login');
-                      resetNotices();
-                    }}
-                    className="w-full min-h-[40px] py-2 text-sm text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] transition-colors cursor-pointer"
-                  >
-                    Back to Sign In
-                  </button>
-                </form>
-              )}
-
-              {mode !== 'reset' && (
-                <>
-                  <div className="flex items-center gap-3 my-6">
-                    <div className="h-px flex-1 bg-[#E5E7E2] dark:bg-[#27362E]" />
-                    <span className="text-xs text-[#6B7A70] dark:text-[#869B8F]">
-                      or continue instantly
+              {password.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[#5A6A60] dark:text-[#9CB0A4]">
+                      Use at least 8 characters with letters and numbers
                     </span>
-                    <div className="h-px flex-1 bg-[#E5E7E2] dark:bg-[#27362E]" />
+                    <span
+                      className={`font-medium ${
+                        passwordStrength.label === 'Strong' || passwordStrength.label === 'Fair'
+                          ? 'text-[#1B4332] dark:text-[#82C9A5]'
+                          : 'text-[#9E2F2F] dark:text-[#FCA5A5]'
+                      }`}
+                    >
+                      {passwordStrength.label}
+                    </span>
                   </div>
-
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={handleGoogleSignIn}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm font-medium text-[#1A2820] dark:text-[#EBF2ED] hover:bg-[#F4F5F2] dark:hover:bg-[#1F2D25] transition-colors flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
-                  >
-                    <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                      <path
-                        fill="#4285F4"
-                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                  <div className="grid grid-cols-4 gap-1 h-1.5">
+                    {[1, 2, 3, 4].map((step) => (
+                      <div
+                        key={step}
+                        className={`rounded-full transition-colors ${
+                          passwordStrength.score >= step
+                            ? passwordStrength.score >= 3
+                              ? 'bg-[#2D6A4F] dark:bg-[#52B788]'
+                              : 'bg-[#D97706]'
+                            : 'bg-[#E5E7E2] dark:bg-[#27362E]'
+                        }`}
                       />
-                      <path
-                        fill="#34A853"
-                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                      />
-                      <path
-                        fill="#EA4335"
-                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                      />
-                    </svg>
-                    Continue with Google
-                  </button>
-                </>
+                    ))}
+                  </div>
+                </div>
               )}
+
+              <label className="inline-flex items-center gap-2 text-xs text-[#5A6A60] dark:text-[#9CB0A4] cursor-pointer min-h-[32px]">
+                <input
+                  type="checkbox"
+                  checked={showPassword}
+                  onChange={(e) => setShowPassword(e.target.checked)}
+                  className="rounded border-[#DCE0D8] dark:border-[#2B3B32] text-[#1B4332]"
+                />
+                Show passwords
+              </label>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                {loading ? 'Creating Account...' : 'Create Account'}
+                {!loading && <ArrowRight className="w-4 h-4" />}
+              </button>
+            </form>
+          )}
+
+          {/* PASSWORD RESET */}
+          {mode === 'reset' && (
+            <form onSubmit={handlePasswordReset} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[#34443A] dark:text-[#B8C7BE] mb-1.5">
+                  Account Email Address
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm text-[#1A2820] dark:text-[#EBF2ED] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#52B788]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-sm font-medium hover:bg-[#143325] dark:hover:bg-[#245740] transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                {loading ? 'Sending reset link...' : 'Send Password Reset Email'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  resetNotices();
+                }}
+                className="w-full min-h-[40px] py-2 text-sm text-[#5A6A60] dark:text-[#9CB0A4] hover:text-[#1A2820] dark:hover:text-[#EBF2ED] transition-colors cursor-pointer"
+              >
+                Back to Sign In
+              </button>
+            </form>
+          )}
+
+          {/* GOOGLE SIGN-IN OPTION */}
+          {mode !== 'reset' && (
+            <>
+              <div className="flex items-center gap-3 my-6">
+                <div className="h-px flex-1 bg-[#E5E7E2] dark:bg-[#27362E]" />
+                <span className="text-xs text-[#6B7A70] dark:text-[#869B8F]">
+                  or continue with Google
+                </span>
+                <div className="h-px flex-1 bg-[#E5E7E2] dark:bg-[#27362E]" />
+              </div>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void handleGoogleSignIn()}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white dark:bg-[#17211C] border border-[#DCE0D8] dark:border-[#2B3B32] text-sm font-medium text-[#1A2820] dark:text-[#EBF2ED] hover:bg-[#F4F5F2] dark:hover:bg-[#1F2D25] transition-colors flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
+              >
+                <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                  />
+                </svg>
+                Continue with Google
+              </button>
             </>
           )}
 

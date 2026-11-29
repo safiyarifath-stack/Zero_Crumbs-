@@ -267,7 +267,7 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
         isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
-        (request.auth.token.email_verified == true || ('emailOtpVerified' in incoming().keys() && incoming().emailOtpVerified == true)) &&
+        request.auth.token.email_verified == true &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
@@ -276,17 +276,26 @@ service cloud.firestore {
         isValidUserProfile(incoming(), userId) &&
         (
           request.auth.token.email_verified == true ||
-          ('emailOtpVerified' in existing().keys() && existing().emailOtpVerified == true) ||
-          ('emailOtpVerified' in incoming().keys() && incoming().emailOtpVerified == true)
+          ('emailOtpVerified' in existing().keys() && existing().emailOtpVerified == true)
         ) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'username', 'email', 'householdSize',
-          'defaultLocation', 'reminderDaysBefore', 'browserNotificationsEnabled',
-          'emailRemindersEnabled', 'emailOtpVerified', 'updatedAt'
-        ]);
+        (
+          (
+            request.auth.token.email_verified == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'username', 'email', 'householdSize',
+              'defaultLocation', 'reminderDaysBefore', 'browserNotificationsEnabled',
+              'emailRemindersEnabled', 'emailOtpVerified', 'updatedAt'
+            ])
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'username', 'email', 'householdSize',
+            'defaultLocation', 'reminderDaysBefore', 'browserNotificationsEnabled',
+            'emailRemindersEnabled', 'updatedAt'
+          ])
+        );
       allow delete: if false;
 
       match /foods/{foodId} {

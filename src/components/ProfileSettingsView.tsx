@@ -1048,9 +1048,27 @@ export function ProfileSettingsView({
                   </div>
 
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-[#34443A] dark:text-[#C5D5CC] mb-1.5">
-                      Account Email
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label className="block text-xs font-medium text-[#34443A] dark:text-[#C5D5CC]">
+                        Account Email
+                      </label>
+                      {accountEmail && (
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium ${
+                            auth.currentUser?.emailVerified || profile?.emailOtpVerified
+                              ? 'bg-[#EEF3EC] dark:bg-[#1E3328] text-[#1B4332] dark:text-[#9CE0B8]'
+                              : 'bg-[#FBF4E9] dark:bg-[#2C2418] text-[#7A561E] dark:text-[#E8C58E]'
+                          }`}
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          {auth.currentUser?.emailVerified
+                            ? 'Verified via Firebase'
+                            : profile?.emailOtpVerified
+                              ? 'Verified Account'
+                              : 'Not Verified'}
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="email"
                       value={accountEmail || 'Not linked'}

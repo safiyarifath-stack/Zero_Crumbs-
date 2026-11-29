@@ -190,7 +190,7 @@ async function requireAuth(
 
   if (!otpVerified) {
     res.status(403).json({
-      error: 'Please verify your email address via Email OTP before performing this action.',
+      error: 'Please verify your email address before performing this action.',
     });
     return;
   }
